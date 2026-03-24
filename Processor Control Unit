@@ -1,0 +1,500 @@
+//==============================================================================
+// Control Unit for LC3 Processor
+//==============================================================================
+`include "Defines.v"
+
+module Control(
+	// External Inputs
+	input  wire        clk,            // Clock
+	input  wire        rst,            // Reset
+	
+	// Inputs from Datapath
+	input wire [3:0] op,                 // Opcode from IR[15:12]
+	input wire JMPSUB,               // IR[11] - JSR vs JSRR
+	input wire AND,                      // IR[5] - AND immediate mode
+	input wire ADD,                      // IR[5] - ADD immediate mode
+	input wire BR_YN,                  // Branch condition met
+	input wire RET,                       // IR[8:6] == 111 (RET instruction)
+	
+	// Outputs to Datapath
+	// Reg Load Enable Signals
+	output reg ir_en,                   // Instruction Register load enable
+	output reg pc_en,                 // Program Counter load enable
+	output reg n_en,                   // Negative flag load enable
+	output reg p_en,                   // Positive flag load enable
+	output reg z_en,                   // Zero flag load enable
+	output reg indir_en,              // Indirect register load enable
+	output reg RF_w_en,           // Register file write enable
+	output reg m_w_en,             // Memory write enable
+	
+	// Multiplexer Select Signals
+	output reg        readport1,		// Register read port 0 address select
+	output reg        readport2,		// Register read port 1 address select
+	output reg        writeport,        		// Register write address select
+	output reg [1:0]  writedport,     	// Register write data select
+	output reg [1:0]  pc_origin,      	// PC source select
+	output reg [1:0]  memreadport,     	// Memory read address select
+	output reg        memwriteport,   	// Memory write address select
+	output reg [1:0]  alu_select,      	// ALU input 0 select
+	output reg [2:0]  alu_sign,        	// ALU input 1 select
+	output reg [1:0]  alu_fx,          		// ALU function select
+	output reg        cc_select       	 	// Condition code source select
+);
+
+	//==========================================================================
+// FSM STATE DEFINITIONS
+//==========================================================================
+	// Fetch-Decode-Execute States
+	localparam STATE_FETCH      = 5'b00000;   // Fetch instruction from memory
+	localparam STATE_DECODE     = 5'b00001;   // Decode instruction & increment PC
+	
+	// Arithmetic Instructions
+	localparam STATE_ADD        = 5'b00010;   // ADD (reg inputs)
+	localparam STATE_ADD2       = 5'b10100;   // ADD (immediate value input)
+	localparam STATE_AND        = 5'b00011;   // AND (reg inputs)
+	localparam STATE_AND2       = 5'b10011;   // AND (immediate value input)
+	localparam STATE_NOT        = 5'b01101;   // NOT (gives the complement of each bit)
+	
+	// Control Flow Instructions
+	localparam STATE_BR         = 5'b00100;   // Branch (conditional)
+	localparam STATE_JMP        = 5'b00101;   // Jump (unconditional)
+	localparam STATE_JSR        = 5'b00110;   // Jump to subroutine
+	localparam STATE_JSRSTEP2   = 5'b10110;   // JSR - Step 2
+	localparam STATE_JSRR       = 5'b00111;   // Jump to subroutine reg
+	localparam STATE_JSRRSTEP2  = 5'b10101;   // JSRR - Step 2
+	
+	// Load Instructions
+	localparam STATE_LD         = 5'b01000;   // Load (direct)
+	localparam STATE_LDI        = 5'b01001;   // Load indirect - Step 1
+	localparam STATE_LDI_STEP2  = 5'b01010;   // Load indirect - Step 2
+	localparam STATE_LDR        = 5'b01011;   // Load reg (base + offset)
+	localparam STATE_LEA        = 5'b01100;   // Load effective address
+	
+	// Store Instructions
+	localparam STATE_ST         = 5'b01111;   // Store (direct)
+	localparam STATE_STI        = 5'b10000;   // Store indirect - Step 1
+	localparam STATE_STISTEP2   = 5'b10111;   // Store indirect - Step 2
+	localparam STATE_STR        = 5'b10001;   // Store reg (base + offset)
+	
+	// System Instructions
+	localparam STATE_HALT       = 5'b10010;   // Halt execution
+
+
+// STATE REGISTERS
+	reg [4:0] state;                   // Current state
+	reg [4:0] next_state;              // Next state
+
+	
+	// Output Combinational Logic
+	// Sets control signals based solely on current state
+	always @(*) begin
+		// Default output reg values (prevents latching)
+		pc_en = 0;
+		ir_en = 0;
+		n_en = 0;
+		p_en = 0;
+		z_en = 0;
+		indir_en = 0;
+		RF_w_en = 0;
+		m_w_en = 0;
+		readport1 = 0;
+		readport2 = 0;
+		writeport = 0;
+		writedport = 2'b00;
+		pc_origin = 2'b00;
+		memreadport = 2'b00;
+		memwriteport = 0;
+		alu_select = 2'b00;
+		alu_sign = 3'b000;
+		alu_fx = 2'b00;
+		cc_select = 0;
+
+		// State-specific control signals
+		case (state)
+			// Fetch state (Load instruction from memory[PC] into IR)
+			STATE_FETCH: begin
+				memreadport = `MEM_R_ADDR_SEL_PC;  // mem address = PC
+				ir_en = 1;                            // Enable IR load
+			end
+			
+			// Decode state (Increment PC to point to next instruction)
+			STATE_DECODE: begin
+				pc_en = 1;                            // Enable PC load
+				pc_origin = `PC_SRC_SEL_INC;          // PC = PC + 1
+			end
+
+			// Arithmetic instructions
+			
+			// ADD: DR = SR1 + SR2
+			STATE_ADD: begin
+				readport1 = `RF_R_ADDR_0_SEL_8_6;     // Read SR1 from ir[8:6]
+				readport2 = `RF_R_ADDR_1_SEL_2_0;     // Read SR2 from ir[2:0]
+				alu_select = `ALU_SRC_0_SEL_REG_0;    // ALU input 0 = SR1
+				alu_sign = `ALU_SRC_1_SEL_REG_1;      // ALU input 1 = SR2
+				alu_fx = `ALU_FN_ADD;                 // ALU performs addition
+				writeport = `RF_W_ADDR_SEL_11_9;      // Write to DR at ir[11:9]
+				writedport = `RF_W_DATA_SEL_ALU;      // Write data from ALU
+				RF_w_en = 1;                          // Enable register write
+				cc_select = `STATUS_SRC_SEL_ALU;      // Set CC from ALU result
+				n_en = 1;
+				p_en = 1;
+				z_en = 1;
+			end
+			
+			// ADD: DR = SR1 + imm5
+			STATE_ADD2: begin
+				readport2 = `RF_R_ADDR_1_SEL_8_6;     // Read SR1 from ir[8:6]
+				alu_select = `ALU_SRC_0_SEL_REG_1;    // ALU input 0 = SR1
+				alu_sign = `ALU_SRC_1_SEL_SXT_5;      // ALU input 1 = sign-ext imm5
+				alu_fx = `ALU_FN_ADD;                 // ALU performs addition
+				writeport = `RF_W_ADDR_SEL_11_9;      // Write to DR
+				writedport = `RF_W_DATA_SEL_ALU;      // Write data from ALU
+				RF_w_en = 1;                          // Enable register write
+				cc_select = `STATUS_SRC_SEL_ALU;      // Set CC from ALU result
+				n_en = 1;
+				p_en = 1;
+				z_en = 1;
+			end
+			
+			// AND: DR = SR1 & SR2
+			STATE_AND: begin
+				readport1 = `RF_R_ADDR_0_SEL_8_6;     // Read SR1 from ir[8:6]
+				readport2 = `RF_R_ADDR_1_SEL_2_0;     // Read SR2 from ir[2:0]
+				alu_select = `ALU_SRC_0_SEL_REG_0;    // ALU input 0 = SR1
+				alu_sign = `ALU_SRC_1_SEL_REG_1;      // ALU input 1 = SR2
+				alu_fx = `ALU_FN_AND;                 // ALU performs bitwise AND
+				writeport = `RF_W_ADDR_SEL_11_9;      // Write to DR
+				writedport = `RF_W_DATA_SEL_ALU;      // Write data from ALU
+				RF_w_en = 1;                          // Enable register write
+				cc_select = `STATUS_SRC_SEL_ALU;      // Set CC from ALU result
+				n_en = 1;
+				p_en = 1;
+				z_en = 1;
+			end
+			
+			// AND: DR = SR1 & imm5
+			STATE_AND2: begin
+				readport2 = `RF_R_ADDR_1_SEL_8_6;     // Read SR1 from ir[8:6]
+				alu_select = `ALU_SRC_0_SEL_REG_1;    // ALU input 0 = SR1
+				alu_sign = `ALU_SRC_1_SEL_SXT_5;      // ALU input 1 = sign-ext imm5
+				alu_fx = `ALU_FN_AND;                 // ALU performs bitwise AND
+				writeport = `RF_W_ADDR_SEL_11_9;      // Write to DR
+				writedport = `RF_W_DATA_SEL_ALU;      // Write data from ALU
+				RF_w_en = 1;                          // Enable register write
+				cc_select = `STATUS_SRC_SEL_ALU;      // Set CC from ALU result
+				n_en = 1;
+				p_en = 1;
+				z_en = 1;
+			end
+			
+			// NOT: DR = ~SR
+			STATE_NOT: begin
+				readport1 = `RF_R_ADDR_0_SEL_8_6;     // Read SR from ir[8:6]
+				alu_select = `ALU_SRC_0_SEL_REG_0;    // ALU input 0 = SR
+				alu_fx = `ALU_FN_NOT;                 // ALU performs bitwise NOT
+				writeport = `RF_W_ADDR_SEL_11_9;      // Write to DR
+				writedport = `RF_W_DATA_SEL_ALU;      // Write data from ALU
+				RF_w_en = 1;                          // Enable register write
+				cc_select = `STATUS_SRC_SEL_ALU;      // Set CC from ALU result
+				n_en = 1;
+				p_en = 1;
+				z_en = 1;
+			end
+	
+			// Control next state instructions
+			// BR: Conditional Branch (If condition met: PC = PC + PCoffset9)
+			STATE_BR: begin
+				if (BR_YN) begin
+					alu_select = `ALU_SRC_0_SEL_PC;    // ALU input 0 = PC
+					alu_sign = `ALU_SRC_1_SEL_SXT_9;   // ALU input 1 = offset9
+					alu_fx = `ALU_FN_ADD;              // ALU adds PC + offset
+					pc_origin = `PC_SRC_SEL_ALU;       // PC source = ALU result
+					pc_en = 1;                         // Enable PC load
+				end
+				
+			end
+			
+			// JMP/RET: Unconditional Jump (PC = BaseR (for RET, BaseR is R7))
+			STATE_JMP: begin
+				readport1 = `RF_R_ADDR_0_SEL_8_6;     // Read BaseR from ir[8:6]
+				pc_origin = `PC_SRC_SEL_REG;          // PC source = register
+				pc_en = 1;                            // Enable PC load
+			end
+			
+			// JSR: Jump to Subroutine - Step 1 (Save return address: R7 = PC)
+			STATE_JSR: begin
+				writeport = `RF_W_ADDR_SEL_7_CN;      // Write to R7
+				writedport = `RF_W_DATA_SEL_PC;       // Data = current PC
+				RF_w_en = 1;                          // Enable register write
+			end
+			
+			// JSR: Jump to Subroutine - Step 2 (PC = PC + PCoffset11)
+			STATE_JSRSTEP2: begin
+				alu_select = `ALU_SRC_0_SEL_PC;       // ALU input 0 = PC
+				alu_sign = `ALU_SRC_1_SEL_SXT_11;     // ALU input 1 = offset11
+				alu_fx = `ALU_FN_ADD;                 // ALU adds PC + offset
+				pc_origin = `PC_SRC_SEL_ALU;          // PC source = ALU result
+				pc_en = 1;                            // Enable PC load
+			end
+			
+			// JSRR: Jump to Subroutine Register - Step 1 (Save return address: R7 = PC)
+			STATE_JSRR: begin
+				writeport = `RF_W_ADDR_SEL_7_CN;      // Write to R7
+				writedport = `RF_W_DATA_SEL_PC;       // Data = current PC
+				RF_w_en = 1;                          // Enable register write
+				readport1 = `RF_R_ADDR_0_SEL_8_6;     // Read BaseR (prepare for step 2)
+			end
+			
+			// JSRR: Jump to Subroutine Register - Step 2 (PC = BaseR)
+			STATE_JSRRSTEP2: begin
+				pc_origin = `PC_SRC_SEL_REG;          // PC source = register
+				pc_en = 1;                            // Enable PC load
+			end
+			
+
+			// LOAD INSTRUCTIONS
+			
+			// LD: Load Direct (DR = mem[PC + PCoffset9])
+			STATE_LD: begin
+				alu_select = `ALU_SRC_0_SEL_PC;       // ALU input 0 = PC
+				alu_sign = `ALU_SRC_1_SEL_SXT_9;      // ALU input 1 = offset9
+				alu_fx = `ALU_FN_ADD;                 // ALU computes address
+				memreadport = `MEM_R_ADDR_SEL_ALU;    // Memory address = ALU result
+				writeport = `RF_W_ADDR_SEL_11_9;      // Write to DR
+				writedport = `RF_W_DATA_SEL_MEM;      // Write data from memory
+				RF_w_en = 1;                          // Enable register write
+				cc_select = `STATUS_SRC_SEL_MEM;      // Set CC from memory data
+				n_en = 1;
+				p_en = 1;
+				z_en = 1;
+			end
+			
+			// LDI: Load Indirect - Step 1 (indirect = mem[PC + PCoffset9)])
+			STATE_LDI: begin
+				alu_select = `ALU_SRC_0_SEL_PC;       // ALU input 0 = PC
+				alu_sign = `ALU_SRC_1_SEL_SXT_9;      // ALU input 1 = offset9
+				alu_fx = `ALU_FN_ADD;                 // ALU computes address
+				memreadport = `MEM_R_ADDR_SEL_ALU;    // Memory address = ALU result
+				indir_en = 1;                         // Load indirect register
+			end
+			
+			// LDI: Load Indirect - Step 2 (DR = mem[indirect])
+			STATE_LDI_STEP2: begin
+				memreadport = `MEM_R_ADDR_SEL_IND;    // Memory address = indirect reg
+				writeport = `RF_W_ADDR_SEL_11_9;      // Write to DR
+				writedport = `RF_W_DATA_SEL_MEM;      // Write data from memory
+				RF_w_en = 1;                          // Enable register write
+				cc_select = `STATUS_SRC_SEL_MEM;      // Set CC from memory data
+				n_en = 1;
+				p_en = 1;
+				z_en = 1;
+			end
+			
+			// LDR: Load Register (DR = mem[BaseR + offset6])
+			STATE_LDR: begin
+				readport1 = `RF_R_ADDR_0_SEL_8_6;     // Read BaseR from ir[8:6]
+				alu_select = `ALU_SRC_0_SEL_REG_0;    // ALU input 0 = BaseR
+				alu_sign = `ALU_SRC_1_SEL_SXT_6;      // ALU input 1 = offset6
+				alu_fx = `ALU_FN_ADD;                 // ALU computes address
+				memreadport = `MEM_R_ADDR_SEL_ALU;    // Memory address = ALU result
+				writeport = `RF_W_ADDR_SEL_11_9;      // Write to DR
+				writedport = `RF_W_DATA_SEL_MEM;      // Write data from memory
+				RF_w_en = 1;                          // Enable register write
+				cc_select = `STATUS_SRC_SEL_MEM;      // Set CC from memory data
+				n_en = 1;
+				p_en = 1;
+				z_en = 1;
+			end
+			
+			// LEA: Load Effective Address
+			// DR = PC + PCoffset9 (address itself, not memory contents)
+			STATE_LEA: begin
+				alu_select = `ALU_SRC_0_SEL_PC;       // ALU input 0 = PC
+				alu_sign = `ALU_SRC_1_SEL_SXT_9;      // ALU input 1 = offset9
+				alu_fx = `ALU_FN_ADD;                 // ALU computes address
+				writeport = `RF_W_ADDR_SEL_11_9;      // Write to DR
+				writedport = `RF_W_DATA_SEL_ALU;      // Write address from ALU
+				RF_w_en = 1;                          // Enable register write
+				cc_select = `STATUS_SRC_SEL_ALU;      // Set CC from ALU result
+				n_en = 1;
+				p_en = 1;
+				z_en = 1;
+			end
+			
+			// Instructions to store
+			
+			// ST: Store Direct (mem[PC + PCoffset9] = SR)
+			STATE_ST: begin
+				alu_select = `ALU_SRC_0_SEL_PC;       // ALU input 0 = PC
+				alu_sign = `ALU_SRC_1_SEL_SXT_9;      // ALU input 1 = offset9
+				alu_fx = `ALU_FN_ADD;                 // ALU computes address
+				readport1 = `RF_R_ADDR_0_SEL_11_9;    // Read SR from ir[11:9]
+				memwriteport = `MEM_W_ADDR_SEL_ALU;   // Memory address = ALU result
+				m_w_en = 1;                           // Enable memory write
+			end
+			
+			// STI: Store Indirect - Step 1 (Load pointer: indirect = mem[PC + PCoffset9])
+			STATE_STI: begin
+				alu_select = `ALU_SRC_0_SEL_PC;       // ALU input 0 = PC
+				alu_sign = `ALU_SRC_1_SEL_SXT_9;      // ALU input 1 = offset9
+				alu_fx = `ALU_FN_ADD;                 // ALU computes address
+				memreadport = `MEM_R_ADDR_SEL_ALU;    // Memory address = ALU result
+				indir_en = 1;                         // Load indirect register
+			end
+			
+			// STI: Store Indirect - Step 2 (mem[indirect] = SR)
+			STATE_STISTEP2: begin
+				readport1 = `RF_R_ADDR_0_SEL_11_9;    // Read SR from ir[11:9]
+				memwriteport = `MEM_W_ADDR_SEL_IND;   // Memory address = indirect reg
+				m_w_en = 1;                           // Enable memory write
+			end
+			
+			// STR: Store Register (mem[BaseR + offset6] = SR)
+			STATE_STR: begin
+				readport1 = `RF_R_ADDR_0_SEL_11_9;    // Read SR from ir[11:9]
+				readport2 = `RF_R_ADDR_1_SEL_8_6;     // Read BaseR from ir[8:6]
+				alu_select = `ALU_SRC_0_SEL_REG_1;    // ALU input 0 = BaseR
+				alu_sign = `ALU_SRC_1_SEL_SXT_6;      // ALU input 1 = offset6
+				alu_fx = `ALU_FN_ADD;                 // ALU computes address
+				memwriteport = `MEM_W_ADDR_SEL_ALU;   // Memory address = ALU result
+				m_w_en = 1;                           // Enable memory write
+			end
+			
+			// Stop Program Instruction
+			// HALT
+			STATE_HALT: begin
+
+			end
+
+			// Default: stay safe if unknown state
+			default: begin
+
+			end
+		endcase
+	end
+
+	//==========================================================================
+	// Next-state combinational logic
+	// Determines state transitions based on current state and inputs
+	always @(*) begin
+		// Default: stay in current state (safety measure)
+		next_state = state;
+		case (state)
+			STATE_FETCH: begin
+				next_state = STATE_DECODE;
+			end
+		
+			// Decode to Execute state (based on opcode)
+			STATE_DECODE: begin
+				if (op == `OC_ADD) begin
+					if (ADD) begin
+						next_state = STATE_ADD2; 
+					end
+					else begin
+						next_state = STATE_ADD;
+					end
+				end
+				else if (op == `OC_AND) begin
+					if (AND) begin
+						next_state = STATE_AND2;
+					end
+					else begin
+						next_state = STATE_AND;
+					end
+				end
+				else if (op == `OC_BR) begin
+					next_state = STATE_BR;
+				end
+				else if (op == `OC_JMP) begin
+					next_state = STATE_JMP;
+				end
+				else if (op == `OC_JSR) begin
+					if (JMPSUB) begin
+						next_state = STATE_JSR; 
+					end
+					else begin
+						next_state = STATE_JSRR; 
+					end
+				end
+				else if (op == `OC_LD) begin
+					next_state = STATE_LD;
+				end
+				else if (op == `OC_LDI) begin
+					next_state = STATE_LDI;
+				end
+				else if (op == `OC_LDR) begin
+					next_state = STATE_LDR;
+				end
+				else if (op == `OC_LEA) begin
+					next_state = STATE_LEA;
+				end
+				else if (op == `OC_NOT) begin
+					next_state = STATE_NOT;
+				end
+				else if (op == `OC_ST) begin
+					next_state = STATE_ST;
+				end
+				else if (op == `OC_STI) begin
+					next_state = STATE_STI;
+				end
+				else if (op == `OC_STR) begin
+					next_state = STATE_STR;
+				end
+				else if (op == `OC_HLT) begin
+					next_state = STATE_HALT;
+				end
+				else begin
+					// If the opcode is unknown, return to fetch state
+					next_state = STATE_FETCH;
+				end
+			end
+			
+			
+			// States that only require one step
+			STATE_ADD:       next_state = STATE_FETCH;
+			STATE_ADD2:      next_state = STATE_FETCH;
+			STATE_AND:       next_state = STATE_FETCH;
+			STATE_AND2:      next_state = STATE_FETCH;
+			STATE_NOT:       next_state = STATE_FETCH;
+			STATE_BR:        next_state = STATE_FETCH;
+			STATE_JMP:       next_state = STATE_FETCH;
+			STATE_LD:        next_state = STATE_FETCH;
+			STATE_LDR:       next_state = STATE_FETCH;
+			STATE_LEA:       next_state = STATE_FETCH;
+			STATE_ST:        next_state = STATE_FETCH;
+			STATE_STR:       next_state = STATE_FETCH;
+			
+		
+			// States with multiple steps
+			STATE_JSR:       next_state = STATE_JSRSTEP2;
+			STATE_JSRSTEP2:  next_state = STATE_FETCH;
+			
+			STATE_JSRR:      next_state = STATE_JSRRSTEP2;
+			STATE_JSRRSTEP2: next_state = STATE_FETCH;
+			
+			STATE_LDI:       next_state = STATE_LDI_STEP2;
+			STATE_LDI_STEP2: next_state = STATE_FETCH;
+			
+			STATE_STI:       next_state = STATE_STISTEP2;
+			STATE_STISTEP2:  next_state = STATE_FETCH;
+
+			// HALT is has no following states
+			STATE_HALT:      next_state = STATE_HALT;
+
+			// Default: return to fetch (safety)
+			default:         next_state = STATE_FETCH;
+		endcase
+	end
+
+	
+	// State update sequential logic (updates the state reg on each clock cycle)
+	always @(posedge clk) begin
+		if (rst) begin
+			state <= STATE_FETCH;
+		end
+		else begin
+			state <= next_state;
+		end
+	end
+
+endmodule
