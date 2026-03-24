@@ -1,0 +1,310 @@
+//==============================================================================
+// Datapath for LC3 Processor
+//==============================================================================
+`include "Defines.v"
+ 
+module Datapath(
+    // External Inputs
+    input wire clk,
+    input wire rst,
+ 
+    // DEBUG Signals
+    input wire [15:0] mem_debug_addr,
+    input wire [2:0] rf_debug_addr,
+    output wire [15:0] mem_debug_data,
+    output wire [15:0] rf_debug_data,
+    output wire [15:0] pc_debug_data,
+ 
+    // Control signals from control unit
+    input wire w_en,             // Enables writing to reg file
+    input wire ir_ld,            // Enables writing to instruction reg 
+    input wire pc_ld,            // Enables writing to program counter
+    input wire mem_w_en,         // Enables writing to memory
+    input wire indir_ld,         // Enables writing to indirect addressing reg 
+ 
+    // Conditional code load signals
+    input wire n_ld,             // Negative
+    input wire z_ld,             // Zero
+    input wire p_ld,             // Positive
+    
+    // Multiplexer select signals
+    input wire rp_addr,          // Register read port 0 address select
+    input wire rq_addr,          // Register read port 1 address select
+    input wire w_addr,           // Register write address select
+    input wire [1:0] w_data,     // Register write data select
+    input wire [1:0] pc_mux,     // PC source select
+    input wire [1:0] rm_addr,    // Memory read address select
+    input wire wm_addr,          // Memory write address select
+    input wire [1:0] i_mux,      // ALU input 0 select
+    input wire [2:0] c_mux,      // ALU input 1 select
+    input wire [1:0] alu_mux,    // ALU function select
+    input wire nzp_mux,          // NZP source select
+    
+    // Status Signals to Control Unit
+    output reg [3:0] op,         // Stores current opcode
+    output reg JSSR,             // JSR vs JSRR indicator
+    output reg AND,              // Indicates whether AND w/ RF or an immediate value
+    output reg ADD,              // Indicates whether ADD w/ RF or an immediate value
+    output reg BR_YES,           // Was the branch condition met or not condition met
+    output reg RET               // Return instruction indicator
+);
+ 
+//=======================================================================
+// Internal Regs
+//=======================================================================
+    reg [15:0] pc;               // Program Counter
+    reg [15:0] ir;               // Instruction Register
+    reg n_reg;                   // Negative condition code
+    reg z_reg;                   // Zero condition code
+    reg p_reg;                   // Positive condition code
+    reg [15:0] indir_reg;        // Indirect addressing register
+ 
+    // Assign PC to debug output
+    assign pc_debug_data = pc;
+ 
+//=======================================================================
+// Multiplexer Output Regs
+//=======================================================================
+// These hold the selected values from each multiplexer
+    // Register File Address Mux Outputs
+    reg [2:0] rp_addr_0_wm;      // Read port 0 address
+    reg [2:0] rq_addr_1_wm;      // Read port 1 address
+    reg [2:0] w_addr_wm;         // Write address
+    
+    // Data Path Mux Outputs
+    reg [15:0] w_data_wm;        // Register write data
+    reg [15:0] pc_mux_wm;        // Next PC value
+    reg [15:0] rm_addr_wm;       // Memory read address
+    reg [15:0] wm_addr_wm;       // Memory write address
+    reg [15:0] nzp_mux_wm;       // Value for NZP evaluation
+    
+    // ALU Mux Outputs
+    reg [15:0] alu_mux1_wm;      // ALU operand 1
+    reg [15:0] alu_mux2_wm;      // ALU operand 2
+    reg [15:0] alu_result;       // ALU result
+ 
+//=======================================================================
+// Memory & RF read data wires
+//=======================================================================
+    wire [15:0] rp_data;         // Register file read port 0 data
+    wire [15:0] rq_data;         // Register file read port 1 data
+    wire [15:0] rm_data;         // Memory read data
+ 
+//======================================================================
+// MEMORY MODULE
+//======================================================================
+    Memory mem(
+        .clk        (clk),
+        .rst        (rst),
+        .r_addr_0   (rm_addr_wm),
+        .r_addr_1   (mem_debug_addr),
+        .w_addr     (wm_addr_wm),
+        .w_data     (rp_data),
+        .w_en       (mem_w_en),
+        .r_data_0   (rm_data),
+        .r_data_1   (mem_debug_data)
+    );
+ 
+//==============================================================================
+// REGISTER FILE MODULE
+//==============================================================================
+    RegisterFile rfile(
+        .clk        (clk),
+        .rst        (rst),
+        .r_addr_0   (rp_addr_0_wm),
+        .r_addr_1   (rq_addr_1_wm),
+        .r_addr_2   (rf_debug_addr),
+        .w_addr     (w_addr_wm),
+        .w_data     (w_data_wm),
+        .w_en       (w_en),
+        .r_data_0   (rp_data),
+        .r_data_1   (rq_data),
+        .r_data_2   (rf_debug_data)
+    );
+ 
+ 
+// Instruction decoder logic (Extracts opcode and instruction-specific bits)
+    always @(*) begin
+        // Extract opcode
+        op = ir[15:12];
+
+        // Initialize control signals (prevents latching)
+        JSSR = 0;
+        ADD = 0;
+        AND = 0;
+        RET = 0;
+        
+        // Determine instruction variants
+        if (ir[11] && ir[15:12] == `OC_JSR) begin
+            JSSR = 1;                             // JSR (vs JSRR)
+        end
+        
+        if (ir[5] && ir[15:12] == `OC_ADD) begin
+            ADD = 1;                              // ADD immediate mode
+        end
+        
+        if (ir[5] && ir[15:12] == `OC_AND) begin
+            AND = 1;                              // AND immediate mode
+        end
+        
+        if (ir[8:6] == 3'b111 && ir[15:12] == `OC_JMP) begin
+            RET = 1;                              // RET (JMP R7)
+        end
+    end
+ 
+ 
+// MULTIPLEXERS (COMBINATIONAL LOGIC)
+    always @(*) begin
+        
+        // RF address 1 mux
+        case (rp_addr)
+            `RF_R_ADDR_0_SEL_8_6:  rp_addr_0_wm = ir[8:6];   // BaseR or SR
+            `RF_R_ADDR_0_SEL_11_9: rp_addr_0_wm = ir[11:9];  // DR or SR1
+            default:               rp_addr_0_wm = 3'b000;
+        endcase
+        
+        // RF address 2 mux
+        case (rq_addr)
+            `RF_R_ADDR_1_SEL_2_0:  rq_addr_1_wm = ir[2:0];   // SR2
+            `RF_R_ADDR_1_SEL_8_6:  rq_addr_1_wm = ir[8:6];   // SR or BaseR
+            default:               rq_addr_1_wm = 3'b000;
+        endcase
+        
+        // RF write address mux
+        case (w_addr)
+            `RF_W_ADDR_SEL_11_9:   w_addr_wm = ir[11:9];     // DR
+            `RF_W_ADDR_SEL_7_CN:   w_addr_wm = 3'd7;         // R7 (for JSR)
+            default:               w_addr_wm = 3'b000;
+        endcase
+        
+        // RF write data mux
+        case (w_data)
+            `RF_W_DATA_SEL_MEM:    w_data_wm = rm_data;       // Gets data from memory
+            `RF_W_DATA_SEL_ALU:    w_data_wm = alu_result;    // from ALU
+            `RF_W_DATA_SEL_PC:     w_data_wm = pc;            // from PC
+            default:               w_data_wm = 16'h0000;
+        endcase
+        
+        // PC source mux
+        case (pc_mux)
+            `PC_SRC_SEL_ALU:       pc_mux_wm = alu_result;    // Branch/Jump target
+            `PC_SRC_SEL_REG:       pc_mux_wm = rp_data;       // JMP/RET
+            `PC_SRC_SEL_INC:       pc_mux_wm = pc + 1;        // Increments pc
+            default:               pc_mux_wm = pc + 1;
+        endcase
+        
+        // Mem read address mux
+        case (rm_addr)
+            `MEM_R_ADDR_SEL_ALU:   rm_addr_wm = alu_result;   // Computed address
+            `MEM_R_ADDR_SEL_IND:   rm_addr_wm = indir_reg;    // Indirect address
+            `MEM_R_ADDR_SEL_PC:    rm_addr_wm = pc;           // PC (for fetch)
+            default:               rm_addr_wm = 16'h0000;
+        endcase
+        
+        // Mem write address mux
+        case (wm_addr)
+            `MEM_W_ADDR_SEL_ALU:   wm_addr_wm = alu_result;   // Computed address
+            `MEM_W_ADDR_SEL_IND:   wm_addr_wm = indir_reg;    // Indirect address
+            default:               wm_addr_wm = 16'h0000;
+        endcase
+        
+        // ALU input 1 mux
+        case (i_mux)
+            `ALU_SRC_0_SEL_PC:     alu_mux1_wm = pc;          // PC value
+            `ALU_SRC_0_SEL_REG_0:  alu_mux1_wm = rp_data;     // Register port 0
+            `ALU_SRC_0_SEL_REG_1:  alu_mux1_wm = rq_data;     // Register port 1
+            default:               alu_mux1_wm = 16'h0000;
+        endcase
+        
+        // ALU input 2 mux (w/ sign extension)
+        case (c_mux)
+            `ALU_SRC_1_SEL_REG_1:  alu_mux2_wm = rq_data;                       // Register
+            `ALU_SRC_1_SEL_SXT_5:  alu_mux2_wm = {{11{ir[4]}}, ir[4:0]};        // imm5
+            `ALU_SRC_1_SEL_SXT_6:  alu_mux2_wm = {{10{ir[5]}}, ir[5:0]};        // offset6
+            `ALU_SRC_1_SEL_SXT_9:  alu_mux2_wm = {{7{ir[8]}}, ir[8:0]};         // PCoffset9
+            `ALU_SRC_1_SEL_SXT_11: alu_mux2_wm = {{5{ir[10]}}, ir[10:0]};       // PCoffset11
+            default:               alu_mux2_wm = 16'h0000;
+        endcase
+        
+        // CC source mux
+        case (nzp_mux)
+            `STATUS_SRC_SEL_ALU:   nzp_mux_wm = alu_result;   // From ALU
+            `STATUS_SRC_SEL_MEM:   nzp_mux_wm = rm_data;      // From memory
+            default:               nzp_mux_wm = 16'h0000;
+        endcase
+    end
+ 
+ 
+// ALU
+    always @(*) begin
+        case (alu_mux)
+            `ALU_FN_ADD:  alu_result = alu_mux1_wm + alu_mux2_wm;   // Addition
+            `ALU_FN_AND:  alu_result = alu_mux1_wm & alu_mux2_wm;   // Bitwise AND
+            `ALU_FN_NOT:  alu_result = ~alu_mux1_wm;                 // Bitwise NOT
+            default:      alu_result = 16'h0000;
+        endcase
+    end
+ 
+ 
+// Branch conditional codes logic
+    always @(*) begin
+        BR_YES = 0;  // Default: don't branch
+        
+        if (ir[15:12] == 4'b0000) begin  // BR instruction
+            if (ir[11] && n_reg) BR_YES = 1;  // BRn: branch if negative
+            if (ir[10] && z_reg) BR_YES = 1;  // BRz: branch if zero
+            if (ir[9]  && p_reg) BR_YES = 1;  // BRp: branch if positive
+        end
+    end
+ 
+// Sequential Logic
+    always @(posedge clk) begin
+        if (rst) begin
+            // Reset all regs
+            pc       <= 16'h0000;
+            ir       <= 16'h0000;
+            n_reg    <= 0;
+            z_reg    <= 0;
+            p_reg    <= 0;
+            indir_reg <= 16'h0000;
+        end
+        else begin
+ 
+            // PC update
+            if (pc_ld) begin
+                pc <= pc_mux_wm;
+            end
+            
+            // IR update
+            if (ir_ld) begin
+                ir <= rm_data;
+            end
+            
+            // Condition Code Updates
+            if (n_ld || z_ld || p_ld) begin
+                // Clear all flags first
+                n_reg <= 0;
+                z_reg <= 0;
+                p_reg <= 0;
+                
+                // Set appropriate flag based on value
+                if (nzp_mux_wm[15] == 1) begin
+                    n_reg <= 1;  // Negative (Since it's two's complement & 1 is in the first place)
+                end
+                else if (nzp_mux_wm == 16'h0000) begin
+                    z_reg <= 1;  // Zero
+                end
+                else begin
+                    p_reg <= 1;  // Positive
+                end
+            end
+            
+            // Indirect Register Update
+            if (indir_ld) begin
+                indir_reg <= rm_data;
+            end
+        end
+    end
+ 
+endmodule
+ 
